@@ -1178,6 +1178,21 @@ void determineCommittedTransactions(CommitBatchContext* self) {
 	}
 }
 
+// Each commit version belongs to exactly one proxy, so this lets a bad mutation found downstream (e.g. delivered to
+// a storage server that doesn't own its key) be traced back to the proxy that tagged it.
+void addCommitVersionDetails(TraceEvent& ev,
+                             Version commitVersion,
+                             Version prevVersion,
+                             LogEpoch epoch,
+                             int numTransactions,
+                             int numCommitted) {
+	ev.detail("Version", commitVersion)
+	    .detail("PrevVersion", prevVersion)
+	    .detail("Epoch", epoch)
+	    .detail("Transactions", numTransactions)
+	    .detail("Committed", numCommitted);
+}
+
 // This first pass through committed transactions deals with "metadata" effects (modifications of txnStateStore, changes
 // to storage servers' responsibilities)
 Future<Void> changeCoordinatorsForMetadata(CommitBatchContext* self) {
@@ -1642,6 +1657,13 @@ Future<Void> postResolution(CommitBatchContext* self) {
 	// error_code_transaction_rejected_range_locked
 	if (self->rangeLockEnabled()) {
 		rejectMutationsForReadLockOnRange(self);
+	}
+
+	// Emitted before tagging and the TLog push, so it is logged even if the proxy dies partway through the push.
+	{
+		TraceEvent ev("CommitProxyCommitVersion", pProxyCommitData->dbgid);
+		addCommitVersionDetails(
+		    ev, self->commitVersion, self->prevVersion, pProxyCommitData->epoch, trs.size(), self->commitCount);
 	}
 
 	// Second pass
@@ -2731,6 +2753,23 @@ public:
 
 	Future<Void> run() { co_await race(receiveExpireRequests(), receiveExpectedCounts(), purgeOldEntries()); }
 };
+
+TEST_CASE("/fdbserver/commitproxy/CommitVersionTrace") {
+	const UID proxyId = deterministicRandom()->randomUniqueID();
+	TraceEvent ev("CommitProxyCommitVersion", proxyId);
+	CommitBatch::addCommitVersionDetails(
+	    ev, /*commitVersion=*/200, /*prevVersion=*/100, /*epoch=*/7, /*numTransactions=*/5, /*numCommitted=*/4);
+
+	const TraceEventFields& fields = ev.getFields();
+	std::string id;
+	ASSERT(fields.tryGetValue("ID", id) && !id.empty());
+	ASSERT_EQ(fields.getValue("Version"), "200");
+	ASSERT_EQ(fields.getValue("PrevVersion"), "100");
+	ASSERT_EQ(fields.getValue("Epoch"), "7");
+	ASSERT_EQ(fields.getValue("Transactions"), "5");
+	ASSERT_EQ(fields.getValue("Committed"), "4");
+	return Void();
+}
 
 TEST_CASE("/fdbserver/commitproxy/IdempotencyIdsExpireServer/ExpireBeforeExpectedCount") {
 	constexpr Version version = 100;
