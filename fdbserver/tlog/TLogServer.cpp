@@ -3063,18 +3063,16 @@ Future<Void> initPersistentState(TLogData* self, Reference<LogData> logData) {
 	co_await self->persistentData->commit();
 }
 
-// LogData::removed can outlive the shared TLog. Own the state needed across suspension points.
-Future<Void> rejoinClusterController(Reference<AsyncVar<ServerDBInfo> const> dbInfo,
-                                     UID tlogDataId,
-                                     Future<Void> terminated,
+// send stopped promise instead of LogData* to avoid reference cycles
+Future<Void> rejoinClusterController(TLogData* self,
                                      TLogInterface tli,
                                      DBRecoveryCount recoveryCount,
                                      Promise<Void> stoppedPromise,
                                      Future<Void> registerWithCC,
                                      bool isPrimary) {
 	LifetimeToken lastMasterLifetime;
-	while (!terminated.isReady()) {
-		auto const& inf = dbInfo->get();
+	while (true) {
+		auto const& inf = self->dbInfo->get();
 		bool isDisplaced =
 		    std::find(inf.priorCommittedLogServers.begin(), inf.priorCommittedLogServers.end(), tli.id()) ==
 		    inf.priorCommittedLogServers.end();
@@ -3096,49 +3094,81 @@ Future<Void> rejoinClusterController(Reference<AsyncVar<ServerDBInfo> const> dbI
 			    .detail("LogSysConf", describe(inf.logSystemConfig.tLogs))
 			    .detail("PriorLogs", describe(inf.priorCommittedLogServers))
 			    .detail("OldLogGens", inf.logSystemConfig.oldTLogs.size());
-			if (buggify()) {
-				co_await race(delay(SERVER_KNOBS->BUGGIFY_WORKER_REMOVED_MAX_LAG * deterministicRandom()->random01()),
-				              terminated);
-			}
+			if (buggify())
+				co_await delay(SERVER_KNOBS->BUGGIFY_WORKER_REMOVED_MAX_LAG * deterministicRandom()->random01());
 			throw worker_removed();
 		} else if (inf.recoveryCount > recoveryCount && stoppedPromise.canBeSet()) {
 			CODE_PROBE(true, "Stopping tlog because new dbinfo has a higher recovery count");
-			TraceEvent("StoppingTLog", tlogDataId)
+			TraceEvent("StoppingTLog", self->dbgid)
 			    .detail("LogId", tli.id())
 			    .detail("NewRecoveryCount", inf.recoveryCount)
 			    .detail("MyRecoveryCount", recoveryCount);
 			stoppedPromise.send(Void());
-			if (terminated.isReady()) {
-				break;
-			}
+		}
+
+		if (self->terminated.isSet()) {
+			co_return;
 		}
 
 		if (registerWithCC.isReady()) {
-			if (!lastMasterLifetime.isEqual(dbInfo->get().masterLifetime)) {
+			if (!lastMasterLifetime.isEqual(self->dbInfo->get().masterLifetime)) {
 				// The TLogRejoinRequest is needed to establish communications with a new master, which doesn't have our
 				// TLogInterface
 				TLogRejoinRequest req(tli);
 				TraceEvent("TLogRejoining", tli.id())
-				    .detail("ClusterController", dbInfo->get().clusterInterface.id())
-				    .detail("DbInfoMasterLifeTime", dbInfo->get().masterLifetime.toString())
+				    .detail("ClusterController", self->dbInfo->get().clusterInterface.id())
+				    .detail("DbInfoMasterLifeTime", self->dbInfo->get().masterLifetime.toString())
 				    .detail("LastMasterLifeTime", lastMasterLifetime.toString());
-				auto res = co_await race(brokenPromiseToNever(dbInfo->get().clusterInterface.tlogRejoin.getReply(req)),
-				                         dbInfo->onChange(),
-				                         terminated);
+				auto res =
+				    co_await race(brokenPromiseToNever(self->dbInfo->get().clusterInterface.tlogRejoin.getReply(req)),
+				                  self->dbInfo->onChange());
 				if (res.index() == 0) {
 					TLogRejoinReply rep = std::get<0>(res);
 					if (rep.masterIsRecovered)
-						lastMasterLifetime = dbInfo->get().masterLifetime;
+						lastMasterLifetime = self->dbInfo->get().masterLifetime;
+				} else {
+					ASSERT(res.index() == 1);
 				}
 			} else {
-				co_await race(dbInfo->onChange(), terminated);
+				co_await self->dbInfo->onChange();
 			}
 		} else {
-			co_await race(registerWithCC, dbInfo->onChange(), terminated);
+			co_await (registerWithCC || self->dbInfo->onChange());
 		}
 	}
-	// Callers race this future against initialization and expect it to finish with an error.
-	throw actor_cancelled();
+}
+
+// Runs `rejoin` as a child of the shared TLog and reports its outcome through `removed`. tLog() destroys the shared
+// actor collection before TLogData, so the loop is cancelled while `self` is still valid, even though holders of
+// LogData::removed can outlive the shared TLog. Errors must not reach the collection: worker_removed there terminates
+// the shared TLog and disposes the persistent state of every generation it hosts.
+Future<Void> reportRejoinOutcome(Future<Void> rejoin, Promise<Void> removed) {
+	Optional<Error> err;
+	try {
+		co_await rejoin;
+	} catch (Error& e) {
+		if (e.code() == error_code_actor_cancelled) {
+			throw;
+		}
+		err = e;
+	}
+	if (err.present()) {
+		removed.sendError(err.get());
+	} else {
+		removed.send(Void());
+	}
+}
+
+Future<Void> startRejoinClusterController(TLogData* self,
+                                          TLogInterface tli,
+                                          DBRecoveryCount recoveryCount,
+                                          Promise<Void> stoppedPromise,
+                                          Future<Void> registerWithCC,
+                                          bool isPrimary) {
+	Promise<Void> removed;
+	self->sharedActors.send(reportRejoinOutcome(
+	    rejoinClusterController(self, tli, recoveryCount, stoppedPromise, registerWithCC, isPrimary), removed));
+	return removed.getFuture();
 }
 
 Future<Void> respondToRecovered(TLogInterface tli, Promise<Void> recoveryComplete) {
@@ -3999,14 +4029,8 @@ Future<Void> restorePersistentState(TLogData* self,
 		logData->version.set(ver);
 		logData->recoveryCount =
 		    BinaryReader::fromStringRef<DBRecoveryCount>(fRecoverCounts.get()[idx].value, Unversioned());
-		logData->removed = rejoinClusterController(self->dbInfo,
-		                                           self->dbgid,
-		                                           self->terminated.getFuture(),
-		                                           recruited,
-		                                           logData->recoveryCount,
-		                                           logData->stoppedPromise,
-		                                           registerWithCC.getFuture(),
-		                                           false);
+		logData->removed = startRejoinClusterController(
+		    self, recruited, logData->recoveryCount, logData->stoppedPromise, registerWithCC.getFuture(), false);
 		removed.push_back(errorOr(logData->removed));
 		logsByVersion.emplace_back(ver, id1);
 
@@ -4263,14 +4287,8 @@ Future<Void> tLogStart(TLogData* self, InitializeTLogRequest req, LocalityData l
 	logData->locality = req.locality;
 	logData->recoveryCount = req.epoch;
 	logData->recoveryTxnVersion = req.recoveryTransactionVersion;
-	logData->removed = rejoinClusterController(self->dbInfo,
-	                                           self->dbgid,
-	                                           self->terminated.getFuture(),
-	                                           recruited,
-	                                           req.epoch,
-	                                           logData->stoppedPromise,
-	                                           Future<Void>(Void()),
-	                                           req.isPrimary);
+	logData->removed = startRejoinClusterController(
+	    self, recruited, req.epoch, logData->stoppedPromise, Future<Void>(Void()), req.isPrimary);
 	self->popOrder.push_back(recruited.id());
 	self->spillOrder.push_back(recruited.id());
 
@@ -4540,23 +4558,185 @@ Future<Void> tLog(IKeyValueStore* persistentData,
 }
 
 // UNIT TESTS
-TEST_CASE("/fdbserver/tlogserver/RejoinClusterControllerStopsOnSharedTLogTermination") {
-	auto dbInfo = makeReference<AsyncVar<ServerDBInfo>>(ServerDBInfo());
-	Promise<Void> terminated;
-	Future<Void> rejoin = rejoinClusterController(dbInfo,
-	                                              UID(1, 1),
-	                                              terminated.getFuture(),
-	                                              TLogInterface(UID(2, 2), UID(1, 1), LocalityData()),
-	                                              dbInfo->get().recoveryCount,
-	                                              Promise<Void>(),
-	                                              Future<Void>(Void()),
-	                                              false);
+// Rejoin-loop ownership experiment: the same scenarios run against PR #14680 (the loop owns its state and races
+// termination) and the owned-child variant (sharedActors owns the loop). kOwnedChild selects the expected outcome.
+namespace {
 
-	ASSERT(!rejoin.isReady());
-	terminated.send(Void());
-	ASSERT(rejoin.isError());
-	ASSERT_EQ(rejoin.getError().code(), error_code_actor_cancelled);
+// A shared TLog without disk stores whose shared actors are owned the way tLog() owns them.
+class RejoinTestTLog : NonCopyable {
+public:
+	RejoinTestTLog()
+	  : dbInfo(makeReference<AsyncVar<ServerDBInfo>>(ServerDBInfo())),
+	    shared(std::make_unique<TLogData>(deterministicRandom()->randomUniqueID(),
+	                                      deterministicRandom()->randomUniqueID(),
+	                                      nullptr,
+	                                      nullptr,
+	                                      dbInfo,
+	                                      makeReference<AsyncVar<bool>>(false),
+	                                      makeReference<AsyncVar<bool>>(false),
+	                                      "",
+	                                      makeReference<AsyncVar<bool>>(false))),
+	    queue(shared->persistentQueue) {
+		sharedActors = actorCollection(shared->sharedActors.getFuture(), &sharedActorCount);
+	}
+
+	~RejoinTestTLog() { shutdown(); }
+
+	// tLog()'s teardown order: signal termination, destroy the shared actor collection, then free TLogData.
+	void shutdown() {
+		if (!shared) {
+			return;
+		}
+		if (shared->terminated.canBeSet()) {
+			shared->terminated.send(Void());
+		}
+		sharedActors = Future<Void>();
+		queue.reset();
+		shared.reset();
+	}
+
+	void setDbInfo(std::function<void(ServerDBInfo&)> change) {
+		ServerDBInfo inf = dbInfo->get();
+		inf.id = deterministicRandom()->randomUniqueID();
+		change(inf);
+		dbInfo->set(inf);
+	}
+
+	Reference<AsyncVar<ServerDBInfo>> dbInfo;
+	std::unique_ptr<TLogData> shared;
+	std::unique_ptr<TLogQueue> queue;
+	int sharedActorCount = 0;
+	Future<Void> sharedActors;
+};
+
+Future<Void> shutdownWhenReady(Future<Void> signal, RejoinTestTLog* t) {
+	co_await signal;
+	t->shutdown();
+}
+
+void displace(ServerDBInfo& inf) {
+	inf.recoveryState = RecoveryState::FULLY_RECOVERED;
+}
+
+double displacementTimeout() {
+	return 2 * SERVER_KNOBS->BUGGIFY_WORKER_REMOVED_MAX_LAG + 1;
+}
+
+constexpr bool kOwnedChild = true;
+
+Future<Void> startLoop(RejoinTestTLog& t, TLogInterface tli, Promise<Void> stopped) {
+	return startRejoinClusterController(t.shared.get(), tli, 0, stopped, Future<Void>(Void()), true);
+}
+
+} // namespace
+
+// Termination, then a dbInfo change after TLogData is freed. Run under valgrind to check for stale reads.
+TEST_CASE("/fdbserver/tlogserver/RejoinExperiment/ShutdownThenDbInfoChange") {
+	RejoinTestTLog t;
+	Future<Void> removed = startLoop(t, TLogInterface(LocalityData()), Promise<Void>());
+	ASSERT(!removed.isReady());
+
+	// PR: the loop exits on termination. Owned child: it exits when the shared actor collection is destroyed.
+	t.shared->terminated.send(Void());
+	TraceEvent("RejoinExperimentAfterTerminated")
+	    .detail("OwnedChild", kOwnedChild)
+	    .detail("LoopExited", removed.isReady());
+	ASSERT(removed.isReady() == !kOwnedChild);
+
+	t.sharedActors = Future<Void>();
+	ASSERT(removed.isReady());
+	t.shutdown();
+
+	ASSERT(removed.isError());
+	TraceEvent("RejoinExperimentShutdownError")
+	    .detail("OwnedChild", kOwnedChild)
+	    .detail("Code", removed.getError().code());
+	ASSERT_EQ(removed.getError().code(), kOwnedChild ? error_code_broken_promise : error_code_actor_cancelled);
+	t.setDbInfo([](ServerDBInfo&) {});
 	return Void();
+}
+
+// removeLog() for a reason other than displacement while the shared TLog keeps running, then a new master.
+TEST_CASE("/fdbserver/tlogserver/RejoinExperiment/LogRemovedWhileSharedTLogRuns") {
+	RejoinTestTLog t;
+	TLogInterface tli = TLogInterface(LocalityData());
+	Promise<Void> stopped;
+	Future<Void> loopAlive = stopped.getFuture();
+	Future<Void> removed = startLoop(t, tli, stopped);
+	stopped = Promise<Void>();
+
+	removed = Future<Void>(); // LogData, the holder of `removed`, is destroyed
+	TraceEvent("RejoinExperimentAfterLogRemoved")
+	    .detail("OwnedChild", kOwnedChild)
+	    .detail("LoopAlive", !loopAlive.isReady())
+	    .detail("SharedActors", t.sharedActorCount);
+	ASSERT(loopAlive.isReady() == !kOwnedChild);
+
+	ClusterControllerFullInterface cc;
+	t.setDbInfo([&](ServerDBInfo& inf) {
+		inf.clusterInterface = cc;
+		inf.masterLifetime.ccID = deterministicRandom()->randomUniqueID();
+	});
+	FutureStream<TLogRejoinRequest> rejoins = cc.tlogRejoin.getFuture();
+	bool announced = rejoins.isReady() && rejoins.pop().myInterface.id() == tli.id();
+	TraceEvent("RejoinExperimentRemovedLogAnnounced").detail("OwnedChild", kOwnedChild).detail("Announced", announced);
+	ASSERT(announced == kOwnedChild);
+	return Void();
+}
+
+// Normal removal must reach `removed` as worker_removed without failing the shared TLog.
+TEST_CASE("/fdbserver/tlogserver/RejoinExperiment/DisplacedLogReportsWorkerRemoved") {
+	RejoinTestTLog t;
+	Future<Void> removed = startLoop(t, TLogInterface(LocalityData()), Promise<Void>());
+	t.setDbInfo(displace);
+	auto res = co_await race(errorOr(removed), delay(displacementTimeout()));
+	ASSERT(res.index() == 0);
+	ErrorOr<Void> outcome = std::get<0>(res);
+	ASSERT(outcome.isError() && outcome.getError().code() == error_code_worker_removed);
+	ASSERT(!t.sharedActors.isReady());
+}
+
+// Stopping the log synchronously tears down the shared TLog before stoppedPromise.send() returns.
+TEST_CASE("/fdbserver/tlogserver/RejoinExperiment/StopTriggersSynchronousTeardown") {
+	if (kOwnedChild && !getenv("FDB_REJOIN_EXPERIMENT_UAF")) {
+		return Void(); // expected use-after-free in the owned-child variant; run it only under valgrind
+	}
+	RejoinTestTLog t;
+	Promise<Void> stopped;
+	Future<Void> teardown = shutdownWhenReady(stopped.getFuture(), &t);
+	Future<Void> removed = startLoop(t, TLogInterface(LocalityData()), stopped);
+	t.setDbInfo([](ServerDBInfo& inf) { inf.recoveryCount = 1; });
+	ASSERT(teardown.isReady() && !t.shared);
+	ASSERT(removed.isError());
+	TraceEvent("RejoinExperimentStopTeardown")
+	    .detail("OwnedChild", kOwnedChild)
+	    .detail("Code", removed.getError().code());
+	return Void();
+}
+
+// The pre-#14680 ownership: LogData::removed holds the loop's only future and can outlive TLogData.
+TEST_CASE("/fdbserver/tlogserver/RejoinExperiment/OriginalOwnershipUseAfterFree") {
+	if (!getenv("FDB_REJOIN_EXPERIMENT_UAF")) {
+		return Void(); // deliberate use-after-free; run it only under valgrind
+	}
+	RejoinTestTLog t;
+	Future<Void> removed = rejoinClusterController(
+	    t.shared.get(), TLogInterface(LocalityData()), 0, Promise<Void>(), Future<Void>(Void()), true);
+	t.shutdown();
+	t.setDbInfo([](ServerDBInfo&) {});
+	return Void();
+}
+
+// Without reportRejoinOutcome(), one generation's removal fails the shared actor collection.
+TEST_CASE("/fdbserver/tlogserver/RejoinExperiment/UnwrappedChildTerminatesSharedTLog") {
+	RejoinTestTLog t;
+	t.shared->sharedActors.send(rejoinClusterController(
+	    t.shared.get(), TLogInterface(LocalityData()), 0, Promise<Void>(), Future<Void>(Void()), true));
+	t.setDbInfo(displace);
+	auto res = co_await race(errorOr(t.sharedActors), delay(displacementTimeout()));
+	ASSERT(res.index() == 0);
+	ErrorOr<Void> outcome = std::get<0>(res);
+	ASSERT(outcome.isError() && outcome.getError().code() == error_code_worker_removed);
 }
 
 namespace {
